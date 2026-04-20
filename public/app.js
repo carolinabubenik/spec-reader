@@ -1,50 +1,62 @@
 const API = 'http://localhost:3010/api';
 
-// State
+// ── State ──
 let currentPath = '';
 let allSpecs = [];
 let activeFile = null;
-let modalCurrentPath = '';
-let modalSelectedPath = '';
+let zoomLevel = 1.0;
+let annotationsOpen = false;
+let clearConfirmTimeout = null;
+let annSaveTimeout = null;
 
-// DOM refs
-const pathInput = document.getElementById('path-input');
-const btnLoad = document.getElementById('btn-load');
-const btnBrowse = document.getElementById('btn-browse');
+// ── DOM refs ──
+const pathInput       = document.getElementById('path-input');
+const btnLoad         = document.getElementById('btn-load');
+const btnBrowse       = document.getElementById('btn-browse');
 const recursiveToggle = document.getElementById('recursive-toggle');
-const specList = document.getElementById('spec-list');
-const sidebarTitle = document.getElementById('sidebar-title');
-const specCount = document.getElementById('spec-count');
-const searchInput = document.getElementById('search-input');
-const welcomeScreen = document.getElementById('welcome-screen');
-const fileViewer = document.getElementById('file-viewer');
-const fileHeader = document.getElementById('file-header');
-const fileContent = document.getElementById('file-content');
-const modalOverlay = document.getElementById('modal-overlay');
-const modalList = document.getElementById('modal-list');
-const modalPathText = document.getElementById('modal-path');
-const modalClose = document.getElementById('modal-close');
-const modalUp = document.getElementById('modal-up');
-const modalConfirm = document.getElementById('modal-confirm');
-const modalSelected = document.getElementById('modal-selected');
+const specList        = document.getElementById('spec-list');
+const sidebarTitle    = document.getElementById('sidebar-title');
+const specCount       = document.getElementById('spec-count');
+const searchInput     = document.getElementById('search-input');
+const welcomeScreen   = document.getElementById('welcome-screen');
+const fileViewer      = document.getElementById('file-viewer');
+const viewerHeader    = document.getElementById('viewer-header');
+const fileContent     = document.getElementById('file-content');
+const annPanel        = document.getElementById('annotations-panel');
+const annTextarea     = document.getElementById('ann-textarea');
+const annSavedInd     = document.getElementById('ann-saved-indicator');
+const annClose        = document.getElementById('ann-close');
+const annCopy         = document.getElementById('ann-copy');
+const annClear        = document.getElementById('ann-clear');
+const modalOverlay    = document.getElementById('modal-overlay');
+const modalList       = document.getElementById('modal-list');
+const modalPathText   = document.getElementById('modal-path');
+const modalClose      = document.getElementById('modal-close');
+const modalUp         = document.getElementById('modal-up');
+const modalConfirm    = document.getElementById('modal-confirm');
+const modalSelected   = document.getElementById('modal-selected');
 
-// Load specs for a path
+// ── Note storage ──
+const noteKey  = path => `specreader_note_${path}`;
+const getNote  = path => localStorage.getItem(noteKey(path)) || '';
+const saveNote = (path, text) => {
+  if (text.trim()) localStorage.setItem(noteKey(path), text);
+  else localStorage.removeItem(noteKey(path));
+};
+
+// ── Load specs ──
 async function loadSpecs(dirPath) {
   if (!dirPath) return;
   currentPath = dirPath;
   pathInput.value = dirPath;
-
   specList.innerHTML = '<div class="loading"><div class="spinner"></div><span>Escaneando...</span></div>';
   sidebarTitle.textContent = dirPath.split(/[\\/]/).pop() || dirPath;
   specCount.textContent = '';
 
   try {
-    const recursive = recursiveToggle.checked;
-    const res = await fetch(`${API}/specs?path=${encodeURIComponent(dirPath)}&recursive=${recursive}`);
+    const res = await fetch(`${API}/specs?path=${encodeURIComponent(dirPath)}&recursive=${recursiveToggle.checked}`);
     const data = await res.json();
-
     if (!res.ok) throw new Error(data.error);
-
     allSpecs = data.specs;
     renderSpecList(allSpecs);
     specCount.textContent = allSpecs.length;
@@ -54,78 +66,81 @@ async function loadSpecs(dirPath) {
   }
 }
 
+// ── Spec list rendering ──
 function getBadge(type) {
-  const map = { markdown: 'badge-markdown', gherkin: 'badge-gherkin', test: 'badge-test', text: 'badge-text' };
+  const map   = { markdown: 'badge-markdown', gherkin: 'badge-gherkin', test: 'badge-test', text: 'badge-text' };
   const label = { markdown: 'MD', gherkin: 'Feature', test: 'Spec', text: 'TXT' };
   return `<span class="badge ${map[type] || 'badge-text'}">${label[type] || type}</span>`;
 }
 
 function getIcon(type) {
-  if (type === 'markdown') return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#818cf8" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
-  if (type === 'gherkin') return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
-  if (type === 'test') return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
-  return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9ca3af" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+  const colors = { markdown: '#818cf8', gherkin: '#34d399', test: '#fbbf24', text: '#9ca3af' };
+  const c = colors[type] || '#9ca3af';
+  return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="${c}" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
 }
 
 function formatSize(bytes) {
   if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / 1048576).toFixed(1)}MB`;
 }
 
 function renderSpecList(specs) {
-  if (specs.length === 0) {
+  if (!specs.length) {
     specList.innerHTML = `<div class="empty-state"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><p>No se encontraron specs<br/>en esta carpeta</p></div>`;
     return;
   }
 
-  // Group by type
   const groups = {};
-  specs.forEach(s => {
-    if (!groups[s.type]) groups[s.type] = [];
-    groups[s.type].push(s);
-  });
-
+  specs.forEach(s => { (groups[s.type] = groups[s.type] || []).push(s); });
   const typeOrder = ['markdown', 'gherkin', 'test', 'text', 'other'];
   const typeLabel = { markdown: 'Markdown', gherkin: 'Gherkin / Features', test: 'Specs & Tests', text: 'Texto', other: 'Otros' };
+  const multiGroup = Object.keys(groups).length > 1;
 
   let html = '';
   typeOrder.forEach(type => {
     if (!groups[type]) return;
-    if (Object.keys(groups).length > 1) {
-      html += `<div class="spec-group">${typeLabel[type]} (${groups[type].length})</div>`;
-    }
+    if (multiGroup) html += `<div class="spec-group">${typeLabel[type]} (${groups[type].length})</div>`;
     groups[type].forEach(spec => {
+      const hasNote = !!getNote(spec.path);
+      const dot = hasNote ? '<span class="note-dot-sidebar" title="Tiene notas"></span>' : '';
       html += `
         <div class="spec-item" data-path="${escHtml(spec.path)}" onclick="openFile('${escHtml(spec.path).replace(/'/g, "\\'")}')">
           <div class="spec-item-icon">${getIcon(spec.type)}</div>
           <div class="spec-item-body">
-            <div class="spec-item-name">${escHtml(spec.name)}</div>
+            <div class="spec-item-name">${escHtml(spec.name)}${dot}</div>
             <div class="spec-item-path">${escHtml(spec.relativePath)}</div>
-            <div class="spec-item-meta">
-              ${getBadge(spec.type)}
-              <span class="spec-size">${formatSize(spec.size)}</span>
-            </div>
+            <div class="spec-item-meta">${getBadge(spec.type)}<span class="spec-size">${formatSize(spec.size)}</span></div>
           </div>
         </div>`;
     });
   });
 
   specList.innerHTML = html;
+  if (activeFile) {
+    const el = specList.querySelector(`[data-path="${CSS.escape(activeFile)}"]`);
+    if (el) el.classList.add('active');
+  }
 }
 
-// Open and display a file
+// ── Open file ──
 async function openFile(filePath) {
   activeFile = filePath;
 
-  // Update active state in list
   document.querySelectorAll('.spec-item').forEach(el => {
     el.classList.toggle('active', el.dataset.path === filePath);
   });
+  const sidebarItem = specList.querySelector(`[data-path="${CSS.escape(filePath)}"]`);
+  if (sidebarItem) sidebarItem.scrollIntoView({ block: 'nearest' });
 
   welcomeScreen.style.display = 'none';
   fileViewer.style.display = 'flex';
   fileContent.innerHTML = '<div class="loading"><div class="spinner"></div><span>Cargando...</span></div>';
+
+  renderViewerHeader(filePath);
+  applyZoom();
+
+  if (annotationsOpen) loadAnnotationIntoPanel(filePath);
 
   const spec = allSpecs.find(s => s.path === filePath);
 
@@ -134,98 +149,295 @@ async function openFile(filePath) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error);
 
-    const name = filePath.split(/[\\/]/).pop();
-    fileHeader.innerHTML = `
-      <div>
-        <span class="file-header-title">${escHtml(name)}</span>
-        <span class="file-header-path">${escHtml(filePath)}</span>
-      </div>
-      <div class="file-header-meta">
-        ${spec ? getBadge(spec.type) : ''}
-        ${spec ? `<span class="spec-size">${formatSize(spec.size)}</span>` : ''}
-      </div>`;
-
     if (data.type === 'markdown' && data.html) {
       fileContent.innerHTML = `<div class="markdown-body">${data.html}</div>`;
       fileContent.querySelectorAll('pre code').forEach(el => hljs.highlightElement(el));
+      makeCollapsible(fileContent.querySelector('.markdown-body'));
     } else if (data.type === 'gherkin') {
-      const highlighted = highlightGherkin(data.raw);
-      fileContent.innerHTML = `<div class="raw-body">${highlighted}</div>`;
+      fileContent.innerHTML = `<div class="raw-body">${highlightGherkin(data.raw)}</div>`;
     } else {
       fileContent.innerHTML = `<pre class="raw-body"><code>${escHtml(data.raw)}</code></pre>`;
       fileContent.querySelectorAll('pre code').forEach(el => hljs.highlightElement(el));
     }
+
+    fileContent.scrollTop = 0;
+    applyZoom();
   } catch (err) {
-    fileContent.innerHTML = `<div class="empty-state"><p>Error al cargar el archivo: ${err.message}</p></div>`;
+    fileContent.innerHTML = `<div class="empty-state"><p>Error al cargar el archivo:<br/>${err.message}</p></div>`;
   }
 }
 
-function highlightGherkin(text) {
-  const lines = text.split('\n').map(line => {
-    const escaped = escHtml(line);
-    if (line.trim().startsWith('#')) return `<span class="gherkin-comment">${escaped}</span>`;
-    const keywords = ['Feature:', 'Background:', 'Scenario:', 'Scenario Outline:', 'Examples:', 'Rule:'];
-    const stepKeywords = ['Given ', 'When ', 'Then ', 'And ', 'But '];
-    for (const kw of keywords) {
-      if (line.trim().startsWith(kw)) return `<span class="gherkin-scenario">${escaped}</span>`;
+// ── Viewer header ──
+function renderViewerHeader(filePath) {
+  const idx     = allSpecs.findIndex(s => s.path === filePath);
+  const spec    = allSpecs[idx];
+  const name    = filePath.split(/[\\/]/).pop();
+  const hasPrev = idx > 0;
+  const hasNext = idx < allSpecs.length - 1;
+  const hasNote = !!getNote(filePath);
+  const pct     = Math.round(zoomLevel * 100);
+
+  viewerHeader.innerHTML = `
+    <div class="vh-nav">
+      <button class="btn-icon" id="btn-prev" title="Anterior (←)" ${hasPrev ? '' : 'disabled'} onclick="navigate(-1)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
+      </button>
+      <button class="btn-icon" id="btn-next" title="Siguiente (→)" ${hasNext ? '' : 'disabled'} onclick="navigate(1)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
+      <span class="vh-counter">${idx + 1} / ${allSpecs.length}</span>
+    </div>
+    <div class="vh-info">
+      <span class="vh-title">${escHtml(name)}</span>
+      ${spec ? getBadge(spec.type) : ''}
+      ${spec ? `<span class="spec-size">${formatSize(spec.size)}</span>` : ''}
+    </div>
+    <div class="vh-actions">
+      <div class="zoom-controls">
+        <button class="btn-icon" onclick="adjustZoom(-0.1)" title="Reducir (−)">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <span class="zoom-value" id="zoom-value">${pct}%</span>
+        <button class="btn-icon" onclick="adjustZoom(0.1)" title="Aumentar (+)">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <button class="btn-icon" onclick="resetZoom()" title="Restaurar zoom" style="opacity:${zoomLevel === 1 ? 0.3 : 1}">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-4.49"/></svg>
+        </button>
+      </div>
+      <button class="btn-notes ${annotationsOpen ? 'active' : ''}" onclick="toggleAnnotations()" title="Mis notas sobre este archivo">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+          <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+        </svg>
+        Notas
+        ${hasNote ? '<span class="note-badge"></span>' : ''}
+      </button>
+    </div>`;
+}
+
+// ── Navigation ──
+function navigate(direction) {
+  if (!allSpecs.length || !activeFile) return;
+  const idx = allSpecs.findIndex(s => s.path === activeFile);
+  const next = allSpecs[idx + direction];
+  if (next) openFile(next.path);
+}
+
+// ── Zoom ──
+function adjustZoom(delta) {
+  zoomLevel = Math.max(0.6, Math.min(2.0, Math.round((zoomLevel + delta) * 10) / 10));
+  applyZoom();
+  const el = document.getElementById('zoom-value');
+  if (el) el.textContent = Math.round(zoomLevel * 100) + '%';
+  const resetBtn = viewerHeader.querySelector('button[title="Restaurar zoom"]');
+  if (resetBtn) resetBtn.style.opacity = zoomLevel === 1 ? '0.3' : '1';
+}
+
+function resetZoom() {
+  zoomLevel = 1.0;
+  applyZoom();
+  const el = document.getElementById('zoom-value');
+  if (el) el.textContent = '100%';
+  const resetBtn = viewerHeader.querySelector('button[title="Restaurar zoom"]');
+  if (resetBtn) resetBtn.style.opacity = '0.3';
+}
+
+function applyZoom() {
+  fileContent.style.zoom = zoomLevel;
+}
+
+// ── Collapsible sections ──
+function makeCollapsible(container) {
+  if (!container) return;
+  const elements = [...container.children];
+
+  elements.forEach(heading => {
+    if (!/^H[23]$/.test(heading.tagName)) return;
+    const level = parseInt(heading.tagName[1]);
+
+    const sectionBody = document.createElement('div');
+    sectionBody.className = 'section-body';
+
+    let sibling = heading.nextElementSibling;
+    while (sibling) {
+      const match = /^H([1-6])$/.exec(sibling.tagName);
+      if (match && parseInt(match[1]) <= level) break;
+      const toMove = sibling;
+      sibling = sibling.nextElementSibling;
+      sectionBody.appendChild(toMove);
     }
-    for (const kw of stepKeywords) {
+
+    heading.insertAdjacentElement('afterend', sectionBody);
+
+    const btn = document.createElement('button');
+    btn.className = 'section-toggle';
+    btn.title = 'Colapsar sección';
+    btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
+    heading.prepend(btn);
+
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const collapsed = sectionBody.classList.toggle('collapsed');
+      btn.classList.toggle('is-collapsed', collapsed);
+      btn.title = collapsed ? 'Expandir sección' : 'Colapsar sección';
+    });
+  });
+}
+
+// ── Annotations ──
+function toggleAnnotations() {
+  annotationsOpen = !annotationsOpen;
+  annPanel.classList.toggle('open', annotationsOpen);
+  if (annotationsOpen && activeFile) {
+    loadAnnotationIntoPanel(activeFile);
+    setTimeout(() => annTextarea.focus(), 260);
+  }
+  if (activeFile) renderViewerHeader(activeFile);
+}
+
+function loadAnnotationIntoPanel(filePath) {
+  annTextarea.value = getNote(filePath);
+  // Reset clear button state
+  clearClearConfirm();
+}
+
+annTextarea.addEventListener('input', () => {
+  if (!activeFile) return;
+  clearTimeout(annSaveTimeout);
+  annSaveTimeout = setTimeout(() => {
+    saveNote(activeFile, annTextarea.value);
+    // Flash saved indicator
+    annSavedInd.classList.add('visible');
+    setTimeout(() => annSavedInd.classList.remove('visible'), 1500);
+    // Update sidebar dot and header badge
+    refreshNoteDots();
+    renderViewerHeader(activeFile);
+  }, 400);
+});
+
+annClose.addEventListener('click', () => {
+  annotationsOpen = false;
+  annPanel.classList.remove('open');
+  if (activeFile) renderViewerHeader(activeFile);
+});
+
+annCopy.addEventListener('click', () => {
+  const text = annTextarea.value.trim();
+  if (!text) { showToast('No hay notas para copiar', 'error'); return; }
+  const header = activeFile ? `# Notas: ${activeFile.split(/[\\/]/).pop()}\n\n` : '';
+  navigator.clipboard.writeText(header + text).then(() => {
+    annCopy.textContent = '✓ Copiado!';
+    setTimeout(() => {
+      annCopy.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copiar todo`;
+    }, 1800);
+    showToast('Notas copiadas al portapapeles', 'success');
+  });
+});
+
+annClear.addEventListener('click', () => {
+  if (annClear.classList.contains('confirming')) {
+    // Second click: confirm clear
+    annTextarea.value = '';
+    if (activeFile) {
+      saveNote(activeFile, '');
+      renderViewerHeader(activeFile);
+      refreshNoteDots();
+    }
+    clearClearConfirm();
+    showToast('Notas eliminadas');
+  } else {
+    // First click: ask for confirm
+    annClear.textContent = '¿Confirmás?';
+    annClear.classList.add('confirming');
+    clearConfirmTimeout = setTimeout(clearClearConfirm, 3000);
+  }
+});
+
+function clearClearConfirm() {
+  clearTimeout(clearConfirmTimeout);
+  annClear.textContent = 'Limpiar';
+  annClear.classList.remove('confirming');
+}
+
+function refreshNoteDots() {
+  document.querySelectorAll('.spec-item').forEach(el => {
+    const path = el.dataset.path;
+    const nameEl = el.querySelector('.spec-item-name');
+    if (!nameEl) return;
+    const existing = nameEl.querySelector('.note-dot-sidebar');
+    const hasNote = !!getNote(path);
+    if (hasNote && !existing) {
+      const dot = document.createElement('span');
+      dot.className = 'note-dot-sidebar';
+      dot.title = 'Tiene notas';
+      nameEl.appendChild(dot);
+    } else if (!hasNote && existing) {
+      existing.remove();
+    }
+  });
+}
+
+// ── Gherkin highlight ──
+function highlightGherkin(text) {
+  return text.split('\n').map(line => {
+    const esc = escHtml(line);
+    if (line.trim().startsWith('#')) return `<span class="gherkin-comment">${esc}</span>`;
+    const scenarioKws = ['Feature:', 'Background:', 'Scenario:', 'Scenario Outline:', 'Examples:', 'Rule:'];
+    const stepKws = ['Given ', 'When ', 'Then ', 'And ', 'But '];
+    for (const kw of scenarioKws) if (line.trim().startsWith(kw)) return `<span class="gherkin-scenario">${esc}</span>`;
+    for (const kw of stepKws) {
       if (line.trim().startsWith(kw)) {
-        return escaped.replace(new RegExp(`^(\\s*)(${kw})`), (_, sp, k) => `${sp}<span class="gherkin-keyword">${k}</span>`);
+        return esc.replace(new RegExp(`^(\\s*)(${kw})`), (_, sp, k) => `${sp}<span class="gherkin-keyword">${k}</span>`);
       }
     }
-    return escaped;
-  });
-  return lines.join('\n');
+    return esc;
+  }).join('\n');
 }
 
-// Search
+// ── Search ──
 searchInput.addEventListener('input', () => {
   const q = searchInput.value.toLowerCase().trim();
-  if (!q) { renderSpecList(allSpecs); return; }
-  const filtered = allSpecs.filter(s => s.name.toLowerCase().includes(q) || s.relativePath.toLowerCase().includes(q));
-  renderSpecList(filtered);
-  if (activeFile) {
-    setTimeout(() => {
-      const el = document.querySelector(`.spec-item[data-path="${CSS.escape(activeFile)}"]`);
-      if (el) el.classList.add('active');
-    }, 0);
-  }
+  renderSpecList(q ? allSpecs.filter(s => s.name.toLowerCase().includes(q) || s.relativePath.toLowerCase().includes(q)) : allSpecs);
 });
 
-// Load button
-btnLoad.addEventListener('click', () => {
-  const p = pathInput.value.trim();
-  if (p) loadSpecs(p);
-});
+// ── Load button ──
+btnLoad.addEventListener('click', () => { const p = pathInput.value.trim(); if (p) loadSpecs(p); });
 pathInput.addEventListener('keydown', e => { if (e.key === 'Enter') { const p = pathInput.value.trim(); if (p) loadSpecs(p); } });
 recursiveToggle.addEventListener('change', () => { if (currentPath) loadSpecs(currentPath); });
 
-// Modal Browser
+// ── Keyboard navigation ──
+document.addEventListener('keydown', e => {
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  if (e.key === 'ArrowLeft')  navigate(-1);
+  if (e.key === 'ArrowRight') navigate(1);
+  if ((e.key === '+' || e.key === '=') && !e.ctrlKey) adjustZoom(0.1);
+  if (e.key === '-' && !e.ctrlKey) adjustZoom(-0.1);
+  if (e.key === '0' && !e.ctrlKey) resetZoom();
+});
+
+// ── Modal Browser ──
+let modalCurrentPath = '';
+let modalSelectedPath = '';
+
 async function browseDir(dirPath) {
   modalCurrentPath = dirPath;
   modalPathText.textContent = dirPath;
   modalList.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
-
   try {
     const res = await fetch(`${API}/browse?path=${encodeURIComponent(dirPath)}`);
     const data = await res.json();
     if (!res.ok) throw new Error(data.error);
-
-    let html = '';
-    data.entries.filter(e => e.isDirectory).forEach(entry => {
-      const isSelected = entry.path === modalSelectedPath;
-      html += `
-        <div class="modal-item${isSelected ? ' selected' : ''}" data-path="${escHtml(entry.path)}" onclick="selectModalItem('${escHtml(entry.path).replace(/'/g, "\\'")}')">
-          <span class="modal-item-icon">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-          </span>
-          <span class="modal-item-name">${escHtml(entry.name)}</span>
-        </div>`;
-    });
-
-    if (!html) html = '<div class="empty-state"><p>No hay subcarpetas</p></div>';
-    modalList.innerHTML = html;
+    const dirs = data.entries.filter(e => e.isDirectory);
+    if (!dirs.length) { modalList.innerHTML = '<div class="empty-state"><p>No hay subcarpetas</p></div>'; return; }
+    modalList.innerHTML = dirs.map(entry => {
+      const sel = entry.path === modalSelectedPath;
+      return `<div class="modal-item${sel ? ' selected' : ''}" data-path="${escHtml(entry.path)}" onclick="selectModalItem('${escHtml(entry.path).replace(/'/g, "\\'")}')">
+        <span class="modal-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
+        <span class="modal-item-name">${escHtml(entry.name)}</span>
+      </div>`;
+    }).join('');
   } catch (err) {
     modalList.innerHTML = `<div class="empty-state"><p>${err.message}</p></div>`;
   }
@@ -244,24 +456,18 @@ function openModal() {
   modalSelected.textContent = '';
   modalConfirm.disabled = true;
   modalOverlay.classList.add('open');
-
-  // Load roots first
   fetch(`${API}/roots`).then(r => r.json()).then(data => {
     if (data.roots.length === 1) {
       browseDir(data.roots[0].path);
     } else {
-      // Show drives
       modalCurrentPath = '';
       modalPathText.textContent = 'Este equipo';
-      let html = '';
-      data.roots.forEach(r => {
-        html += `
-          <div class="modal-item" data-path="${escHtml(r.path)}" onclick="selectModalItem('${escHtml(r.path).replace(/'/g, "\\'")}')">
-            <span class="modal-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/></svg></span>
-            <span class="modal-item-name">${escHtml(r.name)}</span>
-          </div>`;
-      });
-      modalList.innerHTML = html;
+      modalList.innerHTML = data.roots.map(r =>
+        `<div class="modal-item" data-path="${escHtml(r.path)}" onclick="selectModalItem('${escHtml(r.path).replace(/'/g, "\\'")}')">
+          <span class="modal-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/></svg></span>
+          <span class="modal-item-name">${escHtml(r.name)}</span>
+        </div>`
+      ).join('');
     }
   });
 }
@@ -269,28 +475,18 @@ function openModal() {
 btnBrowse.addEventListener('click', openModal);
 modalClose.addEventListener('click', () => modalOverlay.classList.remove('open'));
 modalOverlay.addEventListener('click', e => { if (e.target === modalOverlay) modalOverlay.classList.remove('open'); });
-
 modalUp.addEventListener('click', () => {
   if (!modalCurrentPath) return;
   const parts = modalCurrentPath.replace(/\\/g, '/').split('/').filter(Boolean);
-  if (parts.length <= 1) {
-    // Go to roots
-    openModal();
-    return;
-  }
+  if (parts.length <= 1) { openModal(); return; }
   parts.pop();
-  const parent = (parts.length === 1 && process?.platform !== 'linux') ? parts[0] + ':/' : parts.join('/');
-  browseDir(parent || '/');
+  browseDir(parts.length === 1 ? parts[0] + ':/' : parts.join('/'));
 });
-
 modalConfirm.addEventListener('click', () => {
-  if (modalSelectedPath) {
-    modalOverlay.classList.remove('open');
-    loadSpecs(modalSelectedPath);
-  }
+  if (modalSelectedPath) { modalOverlay.classList.remove('open'); loadSpecs(modalSelectedPath); }
 });
 
-// Utils
+// ── Utils ──
 function escHtml(str) {
   return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
@@ -300,5 +496,5 @@ function showToast(msg, type = '') {
   t.className = 'toast' + (type ? ` ${type}` : '');
   t.textContent = msg;
   document.body.appendChild(t);
-  setTimeout(() => t.remove(), 3500);
+  setTimeout(() => t.remove(), 3000);
 }
