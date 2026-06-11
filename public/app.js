@@ -1,13 +1,23 @@
 const API = 'http://localhost:3010/api';
 
+// ── Persisted prefs keys ──
+const LS_LAST_PATH    = 'specreader_last_path';
+const LS_LAST_BROWSE  = 'specreader_last_browse';
+const LS_THEME        = 'specreader_theme';
+const LS_RECURSIVE    = 'specreader_recursive';
+const LS_TOC_OPEN     = 'specreader_toc_open';
+
 // ── State ──
 let currentPath = '';
 let allSpecs = [];
 let activeFile = null;
 let zoomLevel = 1.0;
 let annotationsOpen = false;
+let tocOpen = localStorage.getItem(LS_TOC_OPEN) !== '0';
 let clearConfirmTimeout = null;
 let annSaveTimeout = null;
+let tocHeadings = [];
+let tocScrollHandler = null;
 
 // ── DOM refs ──
 const pathInput       = document.getElementById('path-input');
@@ -35,6 +45,10 @@ const modalClose      = document.getElementById('modal-close');
 const modalUp         = document.getElementById('modal-up');
 const modalConfirm    = document.getElementById('modal-confirm');
 const modalSelected   = document.getElementById('modal-selected');
+const themeToggle     = document.getElementById('theme-toggle');
+const tocPanel        = document.getElementById('toc-panel');
+const tocList         = document.getElementById('toc-list');
+const tocClose        = document.getElementById('toc-close');
 
 // ── Note storage ──
 const noteKey  = path => `specreader_note_${path}`;
@@ -49,6 +63,8 @@ async function loadSpecs(dirPath) {
   if (!dirPath) return;
   currentPath = dirPath;
   pathInput.value = dirPath;
+  localStorage.setItem(LS_LAST_PATH, dirPath);
+  localStorage.setItem(LS_LAST_BROWSE, dirPath);
   specList.innerHTML = '<div class="loading"><div class="spinner"></div><span>Escaneando...</span></div>';
   sidebarTitle.textContent = dirPath.split(/[\\/]/).pop() || dirPath;
   specCount.textContent = '';
@@ -162,6 +178,7 @@ async function openFile(filePath) {
 
     fileContent.scrollTop = 0;
     applyZoom();
+    buildToc(data.type);
   } catch (err) {
     fileContent.innerHTML = `<div class="empty-state"><p>Error al cargar el archivo:<br/>${err.message}</p></div>`;
   }
@@ -193,6 +210,10 @@ function renderViewerHeader(filePath) {
       ${spec ? `<span class="spec-size">${formatSize(spec.size)}</span>` : ''}
     </div>
     <div class="vh-actions">
+      <button class="btn-toc ${tocOpen ? 'active' : ''}" onclick="toggleToc()" title="Mostrar/ocultar índice de secciones">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+        Índice
+      </button>
       <div class="zoom-controls">
         <button class="btn-icon" onclick="adjustZoom(-0.1)" title="Reducir (−)">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -424,6 +445,7 @@ let modalSelectedPath = '';
 async function browseDir(dirPath) {
   modalCurrentPath = dirPath;
   modalPathText.textContent = dirPath;
+  localStorage.setItem(LS_LAST_BROWSE, dirPath);
   modalList.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
   try {
     const res = await fetch(`${API}/browse?path=${encodeURIComponent(dirPath)}`);
@@ -451,11 +473,20 @@ function selectModalItem(path) {
   browseDir(path);
 }
 
-function openModal() {
+async function openModal() {
   modalSelectedPath = '';
   modalSelected.textContent = '';
   modalConfirm.disabled = true;
   modalOverlay.classList.add('open');
+
+  const lastBrowse = localStorage.getItem(LS_LAST_BROWSE);
+  if (lastBrowse) {
+    try {
+      const res = await fetch(`${API}/browse?path=${encodeURIComponent(lastBrowse)}`);
+      if (res.ok) { browseDir(lastBrowse); return; }
+    } catch {}
+  }
+
   fetch(`${API}/roots`).then(r => r.json()).then(data => {
     if (data.roots.length === 1) {
       browseDir(data.roots[0].path);
@@ -498,3 +529,157 @@ function showToast(msg, type = '') {
   document.body.appendChild(t);
   setTimeout(() => t.remove(), 3000);
 }
+
+function slugify(str) {
+  return String(str).toLowerCase().trim()
+    .replace(/[^\w\s-]/g, '').replace(/[\s_-]+/g, '-').replace(/^-+|-+$/g, '') || 'sec';
+}
+
+// ── TOC ──
+function buildToc(fileType) {
+  tocHeadings = [];
+  if (tocScrollHandler) {
+    fileContent.removeEventListener('scroll', tocScrollHandler);
+    tocScrollHandler = null;
+  }
+
+  if (fileType === 'markdown') {
+    const body = fileContent.querySelector('.markdown-body');
+    if (body) {
+      const seen = {};
+      body.querySelectorAll('h1, h2, h3, h4').forEach(h => {
+        const text = (h.textContent || '').replace(/^\s*[▶▼]?\s*/, '').trim();
+        if (!text) return;
+        let id = slugify(text);
+        if (seen[id]) { id = `${id}-${++seen[id]}`; } else { seen[id] = 1; }
+        h.id = id;
+        tocHeadings.push({ id, text, level: parseInt(h.tagName[1]), el: h });
+      });
+    }
+  } else if (fileType === 'gherkin') {
+    const body = fileContent.querySelector('.raw-body');
+    if (body) {
+      const lines = body.innerHTML.split('\n');
+      const seen = {};
+      const out = lines.map(line => {
+        const plain = line.replace(/<[^>]+>/g, '');
+        const m = plain.match(/^(\s*)(Feature:|Background:|Rule:|Scenario Outline:|Scenario:|Examples:)\s*(.*)$/);
+        if (!m) return line;
+        const kw = m[2], rest = m[3] || '';
+        const label = `${kw} ${rest}`.trim();
+        let id = slugify(label);
+        if (seen[id]) { id = `${id}-${++seen[id]}`; } else { seen[id] = 1; }
+        const level = kw.startsWith('Feature') ? 1 : (kw.startsWith('Background') || kw.startsWith('Rule') ? 2 : 3);
+        tocHeadings.push({ id, text: label, level });
+        return `<span class="gherkin-anchor" id="${id}"></span>${line}`;
+      });
+      body.innerHTML = out.join('\n');
+    }
+  }
+
+  renderToc();
+  applyTocVisibility();
+}
+
+function renderToc() {
+  if (!tocHeadings.length) {
+    tocList.innerHTML = '<div class="toc-empty">Sin secciones detectadas en este archivo</div>';
+    return;
+  }
+  tocList.innerHTML = tocHeadings.map(h =>
+    `<a class="toc-item level-${h.level}" data-id="${escHtml(h.id)}" onclick="scrollToHeading('${escHtml(h.id).replace(/'/g, "\\'")}'); return false;" title="${escHtml(h.text)}">${escHtml(h.text)}</a>`
+  ).join('');
+
+  tocScrollHandler = () => updateActiveTocItem();
+  fileContent.addEventListener('scroll', tocScrollHandler, { passive: true });
+  updateActiveTocItem();
+}
+
+function updateActiveTocItem() {
+  if (!tocHeadings.length) return;
+  const containerTop = fileContent.getBoundingClientRect().top;
+  let activeId = tocHeadings[0].id;
+  for (const h of tocHeadings) {
+    const el = h.el || fileContent.querySelector(`#${CSS.escape(h.id)}`);
+    if (!el) continue;
+    const top = el.getBoundingClientRect().top - containerTop;
+    if (top - 40 <= 0) activeId = h.id;
+    else break;
+  }
+  tocList.querySelectorAll('.toc-item').forEach(el => {
+    el.classList.toggle('active', el.dataset.id === activeId);
+  });
+}
+
+function scrollToHeading(id) {
+  const el = fileContent.querySelector(`#${CSS.escape(id)}`);
+  if (!el) return;
+  const sectionBody = el.parentElement && el.parentElement.classList.contains('section-body') ? null : el.nextElementSibling;
+  if (sectionBody && sectionBody.classList && sectionBody.classList.contains('section-body') && sectionBody.classList.contains('collapsed')) {
+    sectionBody.classList.remove('collapsed');
+    const btn = el.querySelector('.section-toggle');
+    if (btn) { btn.classList.remove('is-collapsed'); btn.title = 'Colapsar sección'; }
+  }
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function toggleToc() {
+  tocOpen = !tocOpen;
+  localStorage.setItem(LS_TOC_OPEN, tocOpen ? '1' : '0');
+  applyTocVisibility();
+  if (activeFile) renderViewerHeader(activeFile);
+}
+
+function applyTocVisibility() {
+  tocPanel.classList.toggle('open', tocOpen && tocHeadings.length > 0);
+  tocPanel.classList.toggle('empty', !tocHeadings.length);
+}
+
+tocClose.addEventListener('click', () => {
+  tocOpen = false;
+  localStorage.setItem(LS_TOC_OPEN, '0');
+  applyTocVisibility();
+  if (activeFile) renderViewerHeader(activeFile);
+});
+
+// ── Theme ──
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  localStorage.setItem(LS_THEME, theme);
+  const dark = document.querySelector('link[href*="github-dark"]');
+  if (dark) dark.disabled = theme === 'light';
+  let light = document.querySelector('link[data-hljs-light]');
+  if (theme === 'light') {
+    if (!light) {
+      light = document.createElement('link');
+      light.rel = 'stylesheet';
+      light.href = 'https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css';
+      light.dataset.hljsLight = '1';
+      document.head.appendChild(light);
+    }
+    light.disabled = false;
+  } else if (light) {
+    light.disabled = true;
+  }
+}
+
+themeToggle.addEventListener('click', () => {
+  const current = document.documentElement.getAttribute('data-theme') || 'dark';
+  applyTheme(current === 'dark' ? 'light' : 'dark');
+});
+
+// ── Init: restore prefs ──
+(function init() {
+  applyTheme(localStorage.getItem(LS_THEME) || 'dark');
+
+  if (localStorage.getItem(LS_RECURSIVE) === '1') recursiveToggle.checked = true;
+  recursiveToggle.addEventListener('change', () => {
+    localStorage.setItem(LS_RECURSIVE, recursiveToggle.checked ? '1' : '0');
+  });
+
+  const lastPath = localStorage.getItem(LS_LAST_PATH);
+  if (lastPath) {
+    pathInput.value = lastPath;
+    loadSpecs(lastPath);
+  }
+})();
