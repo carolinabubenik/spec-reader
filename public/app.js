@@ -142,6 +142,7 @@ function renderSpecList(specs) {
 // ── Open file ──
 async function openFile(filePath) {
   activeFile = filePath;
+  ttsReset();
 
   document.querySelectorAll('.spec-item').forEach(el => {
     el.classList.toggle('active', el.dataset.path === filePath);
@@ -214,6 +215,10 @@ function renderViewerHeader(filePath) {
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
         Índice
       </button>
+      ${TTS_SUPPORTED ? `<button class="btn-toc ${ttsBarOpen ? 'active' : ''}" onclick="toggleTtsBar()" title="Leer el documento en voz alta">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        Escuchar
+      </button>` : ''}
       <div class="zoom-controls">
         <button class="btn-icon" onclick="adjustZoom(-0.1)" title="Reducir (−)">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -430,7 +435,8 @@ recursiveToggle.addEventListener('change', () => { if (currentPath) loadSpecs(cu
 // ── Keyboard navigation ──
 document.addEventListener('keydown', e => {
   const tag = document.activeElement?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  if (e.key === 'Escape' && tts.playing) { ttsPause(); return; }
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   if (e.key === 'ArrowLeft')  navigate(-1);
   if (e.key === 'ArrowRight') navigate(1);
   if ((e.key === '+' || e.key === '=') && !e.ctrlKey) adjustZoom(0.1);
@@ -667,6 +673,298 @@ themeToggle.addEventListener('click', () => {
   const current = document.documentElement.getAttribute('data-theme') || 'dark';
   applyTheme(current === 'dark' ? 'light' : 'dark');
 });
+
+// ── Lectura en voz alta (Web Speech API) ──
+// Lee el documento por unidades (párrafo, ítem de lista, título, fila de tabla).
+// Cada unidad se parte en fragmentos cortos porque Chrome corta las locuciones
+// largas a los ~15 s. Pausar = cancelar y recordar la posición: speechSynthesis.pause()
+// no es confiable con las voces online de Edge/Chrome.
+const TTS_SUPPORTED = 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window;
+const LS_TTS_VOICE  = 'specreader_tts_voice';
+const LS_TTS_RATE   = 'specreader_tts_rate';
+const TTS_BLOCKS    = 'h1,h2,h3,h4,h5,h6,p,li,blockquote,tr,dt,dd';
+const TTS_MAX_CHUNK = 180;
+
+const ttsBar      = document.getElementById('tts-bar');
+const ttsPlayBtn  = document.getElementById('tts-play');
+const ttsProgress = document.getElementById('tts-progress');
+const ttsVoiceSel = document.getElementById('tts-voice');
+const ttsRateSel  = document.getElementById('tts-rate');
+
+let ttsBarOpen = false;
+const tts = { units: null, idx: 0, chunk: 0, playing: false, token: 0, utter: null, currentEl: null };
+
+function ttsCleanText(text) {
+  return String(text)
+    .replace(/\p{Extended_Pictographic}️?/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function ttsSplit(text) {
+  const sentences = text.split(/(?<=[.!?;:])\s+/);
+  const chunks = [];
+  let cur = '';
+  const push = s => { if (s.trim()) chunks.push(s.trim()); };
+  for (let s of sentences) {
+    // Oraciones muy largas: cortar por comas y, si no alcanza, por palabras
+    while (s.length > TTS_MAX_CHUNK) {
+      let cut = s.lastIndexOf(', ', TTS_MAX_CHUNK);
+      if (cut < TTS_MAX_CHUNK / 3) cut = s.lastIndexOf(' ', TTS_MAX_CHUNK);
+      if (cut <= 0) cut = TTS_MAX_CHUNK - 1;
+      push(cur); cur = '';
+      push(s.slice(0, cut + 1));
+      s = s.slice(cut + 1);
+    }
+    if ((cur + ' ' + s).length > TTS_MAX_CHUNK) { push(cur); cur = s; }
+    else cur = cur ? `${cur} ${s}` : s;
+  }
+  push(cur);
+  return chunks;
+}
+
+function ttsBuildUnits() {
+  const units = [];
+  const md = fileContent.querySelector('.markdown-body');
+  if (md) {
+    md.querySelectorAll(TTS_BLOCKS).forEach(el => {
+      if (el.closest('pre')) return;
+      let text;
+      if (el.tagName === 'TR') {
+        text = [...el.cells].map(c => c.textContent.trim()).filter(Boolean).join(', ');
+      } else {
+        // Solo el texto propio: los bloques anidados (p dentro de li, listas anidadas) son unidades aparte
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll(`${TTS_BLOCKS},pre,table,.section-toggle`).forEach(n => n.remove());
+        text = clone.textContent;
+      }
+      text = ttsCleanText(text);
+      if (text) units.push({ el, chunks: ttsSplit(text) });
+    });
+  } else {
+    // Gherkin / texto plano: una unidad por línea, sin resaltado
+    const raw = fileContent.querySelector('.raw-body');
+    (raw ? raw.textContent : '').split('\n').forEach(line => {
+      const text = ttsCleanText(line);
+      if (text) units.push({ el: null, chunks: ttsSplit(text) });
+    });
+  }
+  return units;
+}
+
+function ttsIsSkipped(unit) {
+  return unit.el && unit.el.closest('.section-body.collapsed');
+}
+
+function ttsFirstVisibleIdx() {
+  const top = fileContent.getBoundingClientRect().top;
+  const i = tts.units.findIndex(u => u.el && !ttsIsSkipped(u) && u.el.getBoundingClientRect().bottom > top + 8);
+  return i < 0 ? 0 : i;
+}
+
+function ttsHighlight(unit) {
+  if (tts.currentEl) tts.currentEl.classList.remove('tts-current');
+  tts.currentEl = unit ? unit.el : null;
+  if (!tts.currentEl) return;
+  tts.currentEl.classList.add('tts-current');
+  const c = fileContent.getBoundingClientRect();
+  const r = tts.currentEl.getBoundingClientRect();
+  if (r.top < c.top + 20 || r.bottom > c.bottom - 20) {
+    tts.currentEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+}
+
+function ttsSelectedVoice() {
+  return speechSynthesis.getVoices().find(v => v.name === ttsVoiceSel.value) || null;
+}
+
+function ttsSpeakCurrent() {
+  const token = ++tts.token;
+  speechSynthesis.cancel();
+  while (tts.idx < tts.units.length && ttsIsSkipped(tts.units[tts.idx])) { tts.idx++; tts.chunk = 0; }
+  if (tts.idx >= tts.units.length) { ttsFinish(); return; }
+
+  const unit = tts.units[tts.idx];
+  ttsHighlight(unit);
+  ttsUpdateUi();
+
+  const u = new SpeechSynthesisUtterance(unit.chunks[tts.chunk]);
+  const voice = ttsSelectedVoice();
+  if (voice) { u.voice = voice; u.lang = voice.lang; } else { u.lang = 'es-AR'; }
+  u.rate = parseFloat(ttsRateSel.value) || 1;
+  u.onend = () => {
+    if (token !== tts.token || !tts.playing) return;
+    tts.chunk++;
+    if (tts.chunk >= unit.chunks.length) { tts.idx++; tts.chunk = 0; }
+    ttsSpeakCurrent();
+  };
+  u.onerror = e => {
+    if (token !== tts.token || e.error === 'interrupted' || e.error === 'canceled') return;
+    ttsPause();
+    showToast(`No se pudo leer en voz alta (${e.error})`, 'error');
+  };
+  tts.utter = u; // referencia viva: evita que Chrome recolecte la locución y no dispare onend
+  speechSynthesis.speak(u);
+}
+
+function ttsPlay() {
+  if (!activeFile) return;
+  if (!tts.units) {
+    tts.units = ttsBuildUnits();
+    if (!tts.units.length) { showToast('No hay texto para leer en este archivo', 'error'); tts.units = null; return; }
+    tts.idx = ttsFirstVisibleIdx();
+    tts.chunk = 0;
+  }
+  if (tts.idx >= tts.units.length) { tts.idx = 0; tts.chunk = 0; }
+  tts.playing = true;
+  ttsSpeakCurrent();
+}
+
+function ttsPause() {
+  tts.playing = false;
+  tts.token++;
+  speechSynthesis.cancel();
+  ttsUpdateUi();
+}
+
+function ttsStop() {
+  ttsPause();
+  if (tts.units) { tts.idx = 0; tts.chunk = 0; }
+  ttsHighlight(null);
+  ttsUpdateUi();
+}
+
+function ttsFinish() {
+  tts.playing = false;
+  ttsHighlight(null);
+  ttsUpdateUi();
+  ttsProgress.textContent = 'Fin del documento';
+}
+
+function ttsReset() {
+  if (!TTS_SUPPORTED) return;
+  ttsPause();
+  ttsHighlight(null);
+  tts.units = null;
+  tts.idx = 0;
+  tts.chunk = 0;
+  ttsUpdateUi();
+}
+
+function ttsJump(delta) {
+  if (!tts.units) { ttsPlay(); return; }
+  let i = tts.idx + delta;
+  while (i >= 0 && i < tts.units.length && ttsIsSkipped(tts.units[i])) i += delta;
+  if (i < 0 || i >= tts.units.length) return;
+  tts.idx = i;
+  tts.chunk = 0;
+  if (tts.playing) ttsSpeakCurrent();
+  else { ttsHighlight(tts.units[i]); ttsUpdateUi(); }
+}
+
+function ttsUpdateUi() {
+  ttsBar.classList.toggle('playing', tts.playing);
+  ttsPlayBtn.title = tts.playing ? 'Pausar (Esc)' : 'Leer';
+  ttsPlayBtn.setAttribute('aria-label', ttsPlayBtn.title);
+  ttsProgress.textContent = tts.units ? `${Math.min(tts.idx + 1, tts.units.length)} / ${tts.units.length}` : '';
+}
+
+function toggleTtsBar() {
+  ttsBarOpen = !ttsBarOpen;
+  ttsBar.classList.toggle('open', ttsBarOpen);
+  fileContent.classList.toggle('tts-active', ttsBarOpen);
+  if (ttsBarOpen) ttsPlay();
+  else ttsReset();
+  if (activeFile) renderViewerHeader(activeFile);
+}
+
+function ttsLoadVoices() {
+  const voices = speechSynthesis.getVoices();
+  if (!voices.length) return;
+  const norm = v => v.lang.replace('_', '-');
+  const region = v => (norm(v).split('-')[1] || '').toUpperCase();
+  const isEs = v => norm(v).toLowerCase().startsWith('es');
+  const isSpain = v => isEs(v) && region(v) === 'ES';
+  const isLatam = v => isEs(v) && !isSpain(v);   // es-AR, es-MX, es-US, es-419, …
+  const isNatural = v => /natural|online/i.test(v.name);
+  // Orden: rioplatense primero, después el resto de Latinoamérica; las voces "Natural" arriba en cada región
+  const regionRank = v => ({ AR: 0, UY: 1 })[region(v)] ?? 2;
+  const byRank = (a, b) => (isNatural(b) - isNatural(a)) || (regionRank(a) - regionRank(b)) || a.name.localeCompare(b.name);
+  const latam  = voices.filter(isLatam).sort(byRank);
+  const spain  = voices.filter(isSpain).sort(byRank);
+  const others = voices.filter(v => !isEs(v)).sort((a, b) => norm(a).localeCompare(norm(b)) || a.name.localeCompare(b.name));
+
+  let regionNames = null;
+  try { regionNames = new Intl.DisplayNames(['es'], { type: 'region' }); } catch {}
+  const place = v => {
+    const r = region(v);
+    if (r === '419') return 'Latinoamérica';
+    try { return (r && regionNames && regionNames.of(r)) || norm(v); } catch { return norm(v); }
+  };
+  const shortName = v => v.name
+    .replace(/^(Microsoft|Google)\s+/, '')
+    .replace(/\s+Online\s*\(Natural\)/i, '')
+    .replace(/\s*-\s*[^-]+\([^)]*\)\s*$/, '')   // "… - Spanish (Mexico)"
+    .trim();
+  const opt = v => `<option value="${escHtml(v.name)}">${escHtml(shortName(v))} · ${escHtml(place(v))}${isNatural(v) ? ' ✦' : ''}</option>`;
+  const group = (label, list) => list.length ? `<optgroup label="${label}">${list.map(opt).join('')}</optgroup>` : '';
+  ttsVoiceSel.innerHTML = group('Latinoamérica', latam) + group('España', spain) + group('Otros idiomas', others);
+
+  const saved = localStorage.getItem(LS_TTS_VOICE);
+  const pick = voices.find(v => v.name === saved) || latam[0] || spain[0] || voices.find(v => v.default) || voices[0];
+  ttsVoiceSel.value = pick.name;
+  ttsVoiceSel.title = latam.length ? 'Voz (✦ = voz natural)' :
+    'Voz — no hay voces latinas instaladas. Probá en Edge, o agregá "Español (México)" en Configuración › Hora e idioma › Voz.';
+}
+
+// Muestra corta de la voz elegida, para poder compararlas sin arrancar la lectura
+function ttsPreviewVoice() {
+  ttsPause();
+  const token = tts.token;
+  const voice = ttsSelectedVoice();
+  const isEs = voice && voice.lang.toLowerCase().startsWith('es');
+  const u = new SpeechSynthesisUtterance(isEs || !voice ? 'Hola, así suena esta voz.' : 'Hello, this is how this voice sounds.');
+  if (voice) { u.voice = voice; u.lang = voice.lang; }
+  u.rate = parseFloat(ttsRateSel.value) || 1;
+  u.onend = () => { if (token === tts.token) tts.utter = null; };
+  tts.utter = u;
+  speechSynthesis.speak(u);
+}
+
+if (TTS_SUPPORTED) {
+  ttsLoadVoices();
+  speechSynthesis.addEventListener('voiceschanged', ttsLoadVoices);
+
+  const savedRate = localStorage.getItem(LS_TTS_RATE);
+  if (savedRate && [...ttsRateSel.options].some(o => o.value === savedRate)) ttsRateSel.value = savedRate;
+
+  ttsPlayBtn.addEventListener('click', () => (tts.playing ? ttsPause() : ttsPlay()));
+  document.getElementById('tts-prev').addEventListener('click', () => ttsJump(-1));
+  document.getElementById('tts-next').addEventListener('click', () => ttsJump(1));
+  document.getElementById('tts-stop').addEventListener('click', ttsStop);
+  document.getElementById('tts-close').addEventListener('click', () => { if (ttsBarOpen) toggleTtsBar(); });
+
+  const restartIfPlaying = () => { if (tts.playing) ttsSpeakCurrent(); };
+  ttsVoiceSel.addEventListener('change', () => {
+    localStorage.setItem(LS_TTS_VOICE, ttsVoiceSel.value);
+    if (tts.playing) restartIfPlaying(); else ttsPreviewVoice();
+  });
+  ttsRateSel.addEventListener('change', () => { localStorage.setItem(LS_TTS_RATE, ttsRateSel.value); restartIfPlaying(); });
+
+  // Con el lector abierto, clic en un párrafo = leer desde ahí
+  fileContent.addEventListener('click', e => {
+    if (!ttsBarOpen || e.target.closest('a, button, input, textarea, select')) return;
+    if (window.getSelection && String(window.getSelection()).trim()) return; // está seleccionando texto
+    if (!tts.units) tts.units = ttsBuildUnits();
+    for (let node = e.target; node && node !== fileContent; node = node.parentElement) {
+      const i = tts.units.findIndex(u => u.el === node);
+      if (i >= 0) { tts.idx = i; tts.chunk = 0; tts.playing = true; ttsSpeakCurrent(); return; }
+    }
+  });
+
+  // Chrome sigue hablando después de recargar la página si no se cancela
+  window.addEventListener('pagehide', () => speechSynthesis.cancel());
+}
 
 // ── Init: restore prefs ──
 (function init() {
