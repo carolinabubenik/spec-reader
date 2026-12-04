@@ -140,7 +140,9 @@ function renderSpecList(specs) {
 }
 
 // ── Open file ──
-async function openFile(filePath) {
+// keepScroll: recarga el mismo archivo desde disco sin perder la posición de lectura
+async function openFile(filePath, { keepScroll = false } = {}) {
+  const savedScroll = keepScroll ? fileContent.scrollTop : 0;
   activeFile = filePath;
   ttsReset();
 
@@ -152,7 +154,8 @@ async function openFile(filePath) {
 
   welcomeScreen.style.display = 'none';
   fileViewer.style.display = 'flex';
-  fileContent.innerHTML = '<div class="loading"><div class="spinner"></div><span>Cargando...</span></div>';
+  // Al recargar se deja el contenido viejo a la vista hasta que llega el nuevo, para que no salte
+  if (!keepScroll) fileContent.innerHTML = '<div class="loading"><div class="spinner"></div><span>Cargando...</span></div>';
 
   renderViewerHeader(filePath);
   applyZoom();
@@ -162,9 +165,10 @@ async function openFile(filePath) {
   const spec = allSpecs.find(s => s.path === filePath);
 
   try {
-    const res = await fetch(`${API}/file?path=${encodeURIComponent(filePath)}`);
+    const res = await fetch(`${API}/file?path=${encodeURIComponent(filePath)}`, { cache: 'no-store' });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error);
+    if (activeFile !== filePath) return;   // el usuario abrió otro archivo mientras cargaba
 
     if (data.type === 'markdown' && data.html) {
       fileContent.innerHTML = `<div class="markdown-body">${data.html}</div>`;
@@ -177,9 +181,9 @@ async function openFile(filePath) {
       fileContent.querySelectorAll('pre code').forEach(el => hljs.highlightElement(el));
     }
 
-    fileContent.scrollTop = 0;
     applyZoom();
     buildToc(data.type);
+    fileContent.scrollTop = savedScroll;
   } catch (err) {
     fileContent.innerHTML = `<div class="empty-state"><p>Error al cargar el archivo:<br/>${err.message}</p></div>`;
   }
@@ -207,6 +211,9 @@ function renderViewerHeader(filePath) {
     </div>
     <div class="vh-info">
       <span class="vh-title">${escHtml(name)}</span>
+      <button class="btn-icon" onclick="reloadActiveFile()" title="Recargar desde disco (R)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+      </button>
       ${spec ? getBadge(spec.type) : ''}
       ${spec ? `<span class="spec-size">${formatSize(spec.size)}</span>` : ''}
     </div>
@@ -240,6 +247,10 @@ function renderViewerHeader(filePath) {
         ${hasNote ? '<span class="note-badge"></span>' : ''}
       </button>
     </div>`;
+}
+
+function reloadActiveFile() {
+  if (activeFile) openFile(activeFile, { keepScroll: true });
 }
 
 // ── Navigation ──
@@ -442,6 +453,7 @@ document.addEventListener('keydown', e => {
   if ((e.key === '+' || e.key === '=') && !e.ctrlKey) adjustZoom(0.1);
   if (e.key === '-' && !e.ctrlKey) adjustZoom(-0.1);
   if (e.key === '0' && !e.ctrlKey) resetZoom();
+  if ((e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey && !e.altKey) reloadActiveFile();
 });
 
 // ── Modal Browser ──
@@ -778,6 +790,11 @@ function ttsSelectedVoice() {
   return speechSynthesis.getVoices().find(v => v.name === ttsVoiceSel.value) || null;
 }
 
+// Voces "Multilingual" de Edge (p. ej. "Microsoft AndrewMultilingual Online (Natural)"): leen bien en español aunque su lang sea otro
+function ttsIsMultilingual(v) {
+  return /multilingual/i.test(v.name);
+}
+
 function ttsSpeakCurrent() {
   const token = ++tts.token;
   speechSynthesis.cancel();
@@ -890,9 +907,11 @@ function ttsLoadVoices() {
   // Orden: rioplatense primero, después el resto de Latinoamérica; las voces "Natural" arriba en cada región
   const regionRank = v => ({ AR: 0, UY: 1 })[region(v)] ?? 2;
   const byRank = (a, b) => (isNatural(b) - isNatural(a)) || (regionRank(a) - regionRank(b)) || a.name.localeCompare(b.name);
-  const latam  = voices.filter(isLatam).sort(byRank);
-  const spain  = voices.filter(isSpain).sort(byRank);
-  const others = voices.filter(v => !isEs(v)).sort((a, b) => norm(a).localeCompare(norm(b)) || a.name.localeCompare(b.name));
+  const multi  = voices.filter(ttsIsMultilingual).sort((a, b) => a.name.localeCompare(b.name));
+  const rest   = voices.filter(v => !ttsIsMultilingual(v));
+  const latam  = rest.filter(isLatam).sort(byRank);
+  const spain  = rest.filter(isSpain).sort(byRank);
+  const others = rest.filter(v => !isEs(v)).sort((a, b) => norm(a).localeCompare(norm(b)) || a.name.localeCompare(b.name));
 
   let regionNames = null;
   try { regionNames = new Intl.DisplayNames(['es'], { type: 'region' }); } catch {}
@@ -904,16 +923,17 @@ function ttsLoadVoices() {
   const shortName = v => v.name
     .replace(/^(Microsoft|Google)\s+/, '')
     .replace(/\s+Online\s*\(Natural\)/i, '')
+    .replace(/Multilingual/i, '')
     .replace(/\s*-\s*[^-]+\([^)]*\)\s*$/, '')   // "… - Spanish (Mexico)"
     .trim();
   const opt = v => `<option value="${escHtml(v.name)}">${escHtml(shortName(v))} · ${escHtml(place(v))}${isNatural(v) ? ' ✦' : ''}</option>`;
   const group = (label, list) => list.length ? `<optgroup label="${label}">${list.map(opt).join('')}</optgroup>` : '';
-  ttsVoiceSel.innerHTML = group('Latinoamérica', latam) + group('España', spain) + group('Otros idiomas', others);
+  ttsVoiceSel.innerHTML = group('Multilingües', multi) + group('Latinoamérica', latam) +group('España', spain) + group('Otros idiomas', others);
 
   const saved = localStorage.getItem(LS_TTS_VOICE);
-  const pick = voices.find(v => v.name === saved) || latam[0] || spain[0] || voices.find(v => v.default) || voices[0];
+  const pick = voices.find(v => v.name === saved) || multi[0] || latam[0] || spain[0] || voices.find(v => v.default) || voices[0];
   ttsVoiceSel.value = pick.name;
-  ttsVoiceSel.title = latam.length ? 'Voz (✦ = voz natural)' :
+  ttsVoiceSel.title = (latam.length || multi.length) ?'Voz (✦ = voz natural)' :
     'Voz — no hay voces latinas instaladas. Probá en Edge, o agregá "Español (México)" en Configuración › Hora e idioma › Voz.';
 }
 
@@ -922,7 +942,7 @@ function ttsPreviewVoice() {
   ttsPause();
   const token = tts.token;
   const voice = ttsSelectedVoice();
-  const isEs = voice && voice.lang.toLowerCase().startsWith('es');
+  const isEs = voice && (voice.lang.toLowerCase().startsWith('es') || ttsIsMultilingual(voice));
   const u = new SpeechSynthesisUtterance(isEs || !voice ? 'Hola, así suena esta voz.' : 'Hello, this is how this voice sounds.');
   if (voice) { u.voice = voice; u.lang = voice.lang; }
   u.rate = parseFloat(ttsRateSel.value) || 1;
